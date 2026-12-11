@@ -114,7 +114,8 @@ impl ArrayReader for FixedSizeListArrayReader {
                 }
 
                 boundary_defs.push(d);
-                current_row_len = (d >= self.def_level).then_some(1);
+                current_row_len =
+                    (d + 1 >= self.def_level).then_some(usize::from(d >= self.def_level));
             } else if r == self.rep_level {
                 if let Some(row_len) = current_row_len.as_mut() {
                     *row_len += 1;
@@ -184,7 +185,10 @@ impl ArrayReader for FixedSizeListArrayReader {
             .len(list_len)
             .add_child_data(child_data);
 
-        if self.nullable {
+        // Required lists can still be absent under a null ancestor. Mask their
+        // padded child nulls as well, so the result is valid independently of
+        // the ancestor's null bitmap.
+        if self.nullable || items_count != list_len {
             let mut validity = BooleanBufferBuilder::new(list_len);
             build_filtered_validity_bitmap(
                 &boundary_defs,
@@ -229,11 +233,11 @@ mod tests {
     };
     use arrow::datatypes::{Field, Int32Type};
     use arrow_array::{
-        FixedSizeListArray, ListArray, PrimitiveArray, RecordBatch,
+        FixedSizeListArray, Int32Array, ListArray, PrimitiveArray, RecordBatch,
         builder::{FixedSizeListBuilder, Int32Builder, ListBuilder},
         cast::AsArray,
     };
-    use arrow_buffer::Buffer;
+    use arrow_buffer::{Buffer, NullBuffer};
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::Schema;
     use bytes::Bytes;
@@ -340,6 +344,72 @@ mod tests {
             err.to_string(),
             "Parquet error: Encountered misaligned row with length 1 (expected length 2)"
         );
+    }
+
+    #[test]
+    fn required_list_under_null_parent_masks_padding() {
+        // The required list is absent when its optional parent struct is null.
+        let item_reader = make_int32_page_reader(
+            &[7, 8, 9, 10],
+            &[0, 2, 2, 0, 2, 2],
+            &[0, 0, 1, 0, 0, 1],
+            2,
+            1,
+            Some(1),
+        );
+        let field = Arc::new(Field::new("element", ArrowType::Int32, false));
+        let mut reader = FixedSizeListArrayReader::new(
+            item_reader,
+            2,
+            ArrowType::FixedSizeList(field.clone(), 2),
+            2,
+            1,
+            false,
+            None,
+        );
+        let actual = reader.next_batch(4).unwrap();
+        let actual = actual.as_fixed_size_list();
+        // Reconstruct through the validating constructor: unmasked null child
+        // padding makes downstream kernels such as concat reject the array.
+        let validated = FixedSizeListArray::try_new(
+            field.clone(),
+            2,
+            actual.values().clone(),
+            actual.nulls().cloned(),
+        )
+        .unwrap();
+        let expected = FixedSizeListArray::new(
+            field,
+            2,
+            Arc::new(Int32Array::from(vec![
+                None,
+                None,
+                Some(7),
+                Some(8),
+                None,
+                None,
+                Some(9),
+                Some(10),
+            ])),
+            Some(NullBuffer::from(vec![false, true, false, true])),
+        );
+        assert_eq!(validated, expected);
+    }
+
+    #[test]
+    fn empty_non_null_list_rejects_positive_fixed_size() {
+        let item_reader = make_int32_page_reader(&[], &[1], &[0], 2, 1, Some(1));
+        let mut reader = FixedSizeListArrayReader::new(
+            item_reader,
+            2,
+            ArrowType::FixedSizeList(Arc::new(Field::new("element", ArrowType::Int32, false)), 2),
+            2,
+            1,
+            true,
+            None,
+        );
+        let error = reader.next_batch(1).unwrap_err();
+        assert!(error.to_string().contains("length 0 (expected length 2)"));
     }
 
     #[test]
