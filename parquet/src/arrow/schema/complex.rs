@@ -9,10 +9,10 @@ use crate::arrow::schema::extension::try_add_extension_type;
 use crate::arrow::schema::primitive::convert_primitive;
 use crate::arrow::schema::virtual_type::{RowGroupIndex, RowNumber};
 use crate::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
-use crate::basic::{ConvertedType, Repetition};
+use crate::basic::{ConvertedType, LogicalType, Repetition};
 use crate::errors::ParquetError;
 use crate::errors::Result;
-use crate::schema::types::{SchemaDescriptor, Type, TypePtr};
+use crate::schema::types::{SchemaDescriptor, Type, TypePtr, validate_finite_vector_type};
 use arrow_schema::{DataType, Field, Fields, SchemaBuilder, extension::ExtensionType};
 
 fn get_repetition(t: &Type) -> Repetition {
@@ -520,6 +520,27 @@ impl Visitor {
         }
 
         let fields = list_type.get_fields();
+        let finite_vector_size = match list_type.get_basic_info().logical_type_ref() {
+            Some(LogicalType::FiniteVector(vector)) => {
+                validate_finite_vector_type(
+                    list_type.name(),
+                    Some(get_repetition(list_type)),
+                    fields,
+                    vector.num_elements,
+                )?;
+                if let Some(DataType::FixedSizeList(_, size)) = &context.data_type
+                    && *size != vector.num_elements
+                {
+                    return Err(arrow_err!(
+                        "FINITE_VECTOR length {} does not match Arrow fixed-size list length {}",
+                        vector.num_elements,
+                        size
+                    ));
+                }
+                Some(vector.num_elements)
+            }
+            _ => None,
+        };
         if fields.len() != 1 {
             return Err(arrow_err!(
                 "list type must have a single child, found {}",
@@ -626,13 +647,14 @@ impl Visitor {
                 let item_field = Arc::new(convert_field(item_type, &item, arrow_field, true)?);
 
                 // Use arrow type as hint for index size
-                let arrow_type = match context.data_type {
-                    Some(DataType::LargeList(_)) => DataType::LargeList(item_field),
-                    Some(DataType::FixedSizeList(_, len)) => {
+                let arrow_type = match (finite_vector_size, context.data_type) {
+                    (Some(size), None) => DataType::FixedSizeList(item_field, size),
+                    (_, Some(DataType::LargeList(_))) => DataType::LargeList(item_field),
+                    (_, Some(DataType::FixedSizeList(_, len))) => {
                         DataType::FixedSizeList(item_field, len)
                     }
-                    Some(DataType::ListView(_)) => DataType::ListView(item_field),
-                    Some(DataType::LargeListView(_)) => DataType::LargeListView(item_field),
+                    (_, Some(DataType::ListView(_))) => DataType::ListView(item_field),
+                    (_, Some(DataType::LargeListView(_))) => DataType::LargeListView(item_field),
                     _ => DataType::List(item_field),
                 };
 
@@ -657,6 +679,11 @@ impl Visitor {
     ) -> Result<Option<ParquetField>> {
         if cur_type.is_primitive() {
             self.visit_primitive(cur_type, context)
+        } else if matches!(
+            cur_type.get_basic_info().logical_type_ref(),
+            Some(LogicalType::FiniteVector(_))
+        ) {
+            self.visit_list(cur_type, context)
         } else {
             match cur_type.get_basic_info().converted_type() {
                 ConvertedType::LIST => self.visit_list(cur_type, context),
@@ -864,6 +891,50 @@ mod tests {
 
         assert_eq!(schema_fields, &expected_fields);
 
+        Ok(())
+    }
+
+    #[test]
+    fn finite_vector_inference_and_list_hints() -> crate::errors::Result<()> {
+        let parquet_schema = SchemaDescriptor::new(Arc::new(parse_message_type(
+            "message schema {
+                optional group embedding (FINITE_VECTOR(3)) {
+                    repeated group list { required float element; }
+                }
+            }",
+        )?));
+        let element = Arc::new(Field::new("element", DataType::Float32, false));
+        let fixed = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::FixedSizeList(element.clone(), 3),
+            true,
+        )]);
+        let inferred = convert_schema(&parquet_schema, ProjectionMask::all(), None)?.unwrap();
+        assert_eq!(inferred.arrow_type, DataType::Struct(fixed.clone()));
+        let hinted = convert_schema(&parquet_schema, ProjectionMask::all(), Some(&fixed))?.unwrap();
+        assert_eq!(hinted.arrow_type, inferred.arrow_type);
+
+        // As with ordinary LIST, an explicit variable-size Arrow type is honored.
+        let list = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::List(element.clone()),
+            true,
+        )]);
+        let hinted = convert_schema(&parquet_schema, ProjectionMask::all(), Some(&list))?.unwrap();
+        assert_eq!(hinted.arrow_type, DataType::Struct(list));
+
+        let wrong_size = Fields::from(vec![Field::new(
+            "embedding",
+            DataType::FixedSizeList(element, 2),
+            true,
+        )]);
+        let error =
+            convert_schema(&parquet_schema, ProjectionMask::all(), Some(&wrong_size)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FINITE_VECTOR length 3 does not match Arrow fixed-size list length 2")
+        );
         Ok(())
     }
 
